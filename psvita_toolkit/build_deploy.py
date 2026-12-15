@@ -221,6 +221,21 @@ STRINGS = {
         "en": "[*] Generator: Unix Makefiles (install 'ninja' for faster builds)",
         "pt": "[*] Gerador: Unix Makefiles (instale o 'ninja' para builds mais rápidos)",
     },
+    "build_deploy.appledouble_cleaned": {
+        "es": "[*] Archivos AppleDouble (._*) eliminados en {path}: {count}",
+        "en": "[*] AppleDouble (._*) files removed in {path}: {count}",
+        "pt": "[*] Arquivos AppleDouble (._*) removidos em {path}: {count}",
+    },
+    "build_deploy.retry_make_generator": {
+        "es": "[*] El build con Ninja falló; reintentando con Unix Makefiles (algunos proyectos asumen Make internamente)...",
+        "en": "[*] Ninja build failed; retrying with Unix Makefiles (some projects assume Make internally)...",
+        "pt": "[*] O build com Ninja falhou; tentando novamente com Unix Makefiles (alguns projetos assumem Make internamente)...",
+    },
+    "build_deploy.prebuilding_sce_libc_bridge": {
+        "es": "[*] Pre-compilando stubs SceLibcBridge (evita el error de grafo Ninja en builds frescos)...",
+        "en": "[*] Pre-building SceLibcBridge stubs (avoids the Ninja graph error on fresh builds)...",
+        "pt": "[*] Pré-compilando stubs SceLibcBridge (evita o erro de grafo Ninja em builds novos)...",
+    },
     "build_deploy.compile_commands_copied": {
         "es": "[+] compile_commands.json copiado a la raíz del proyecto (para clangd/IDEs).",
         "en": "[+] compile_commands.json copied to the project root (for clangd/IDEs).",
@@ -442,10 +457,79 @@ def _stage_in_tmp(project_dir, build_dir):
     subprocess.run([
         "rsync", "-a",
         "--filter", ":- .gitignore",
-        "--exclude", ".git", "--exclude", ".*", "--exclude", str(build_dir),
+        "--exclude", ".git", "--exclude", ".*", "--exclude", "._*",
+        "--exclude", str(build_dir),
         f"{project_dir}/", f"{tmp_src}/",
     ], check=True)
+    # The .gitignore filter above can drop build inputs that vita_create_vpk
+    # still references -- e.g. a blanket `*.png` ignore also drops the
+    # tracked LiveArea/manual PNGs under extras/, which then fail the VPK
+    # step in the staged tree ("missing and no known rule to make it").
+    # These two dirs are small and always build inputs, so copy them back
+    # verbatim from the real project.
+    for rel in ("extras", "sce_sys"):
+        src_dir = project_dir / rel
+        if src_dir.is_dir():
+            shutil.copytree(src_dir, tmp_src / rel, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("._*"))
     return tmp_root, tmp_src, tmp_build
+
+
+def _clean_appledouble_junk(root):
+    """!
+    @brief Delete macOS AppleDouble (`._*`) files under `root`.
+    @param root Directory to walk.
+    @return Number of files removed.
+    @note On external (non-HFS+) volumes macOS litters `._*` files next to
+          real ones. Most are harmless, but inside `.git/modules/.../pack`
+          a `._pack-*.idx` makes git fail with "non-monotonic index" when a
+          vendored submodule's Makefile runs git -- which broke in-place
+          builds. These files are never tracked, so deleting them is safe.
+    """
+    removed = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            if name.startswith("._"):
+                try:
+                    os.remove(os.path.join(dirpath, name))
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+def _prebuild_sce_libc_bridge(tmp_build, env):
+    """!
+    @brief Pre-build the `SceLibcBridge` stub target, if the project has one.
+    @param tmp_build Staged build directory (already configured).
+    @param env Environment for the cmake invocation.
+    @note Vendor copies of `lib/libc_bridge` whose `add_custom_target`
+          lacks a `BYPRODUCTS` declaration for `libSceLibcBridge_stub.a`
+          make Ninja abort graph loading on fresh build dirs ("missing and
+          no known rule to make it") because the file is linked but no rule
+          claims to produce it. Building the target first (its own edge
+          closure excludes the executable link) creates the `.a` up front,
+          so the main build's graph validates. No-op when the target does
+          not exist; failures are ignored here -- the main build surfaces
+          the real error.
+    """
+    try:
+        help_r = subprocess.run(
+            ["cmake", "--build", str(tmp_build), "--target", "help"],
+            capture_output=True, text=True, env=env, timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    if "SceLibcBridge" not in (help_r.stdout or ""):
+        return
+    print(t("build_deploy.prebuilding_sce_libc_bridge"))
+    try:
+        subprocess.run(
+            ["cmake", "--build", str(tmp_build), "--target", "SceLibcBridge"],
+            env=env, timeout=600,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _is_elf(path):
@@ -537,37 +621,53 @@ def _run_cmake_direct(project_dir, build_dir, preset, extra_args, global_cfg, no
 
     tmp_root, tmp_src, tmp_build = _stage_in_tmp(project_dir, build_dir)
     try:
-        cmake_args = [
-            "cmake", "-G", generator,
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            str(tmp_src),
-        ]
-        if preset and preset != "custom":
-            cmake_args.append(f"-DCMAKE_BUILD_TYPE={_CMAKE_BUILD_TYPES.get(preset, 'Release')}")
-        cmake_args.extend(extra_args or [])
-        cmake_args.extend(extra_cmake_opts)
-        print(f"{t('build_deploy.running_command', cmd=' '.join(cmake_args))}\n")
-        r = subprocess.run(cmake_args, cwd=tmp_build, env=env)
-        if r.returncode != 0:
-            print(f"{C.RED}{t('build_deploy.cmake_configure_failed')}{C.RESET}")
-            return False
-
+        # Some legacy projects assume the Unix Makefiles generator internally
+        # (e.g. ${CMAKE_MAKE_PROGRAM} driving a vendored Makefile, which
+        # becomes `ninja` under the Ninja generator and fails). If the
+        # preferred generator's build fails, retry once with Unix Makefiles
+        # in a wiped build dir before giving up.
+        generators = [generator]
+        if generator == "Ninja":
+            generators.append("Unix Makefiles")
         jobs = subprocess.run(["sysctl", "-n", "hw.ncpu"], capture_output=True, text=True).stdout.strip() or "4"
-        build_args = ["cmake", "--build", str(tmp_build), "--parallel", jobs]
-        print(f"\n{t('build_deploy.running_command', cmd=' '.join(build_args))}\n")
-        r = subprocess.run(build_args, cwd=tmp_build, env=env)
-        if r.returncode != 0:
-            return False
+        for attempt, gen in enumerate(generators):
+            if attempt:
+                print(f"{C.YELLOW}{t('build_deploy.retry_make_generator')}{C.RESET}")
+                shutil.rmtree(tmp_build, ignore_errors=True)
+                tmp_build.mkdir()
+            cmake_args = [
+                "cmake", "-G", gen,
+                "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                str(tmp_src),
+            ]
+            if preset and preset != "custom":
+                cmake_args.append(f"-DCMAKE_BUILD_TYPE={_CMAKE_BUILD_TYPES.get(preset, 'Release')}")
+            cmake_args.extend(extra_args or [])
+            cmake_args.extend(extra_cmake_opts)
+            print(f"{t('build_deploy.running_command', cmd=' '.join(cmake_args))}\n")
+            r = subprocess.run(cmake_args, cwd=tmp_build, env=env)
+            if r.returncode != 0:
+                print(f"{C.RED}{t('build_deploy.cmake_configure_failed')}{C.RESET}")
+                continue
 
-        if _copy_build_outputs(tmp_build, build_path):
-            print(f"{C.GREEN}{t('build_deploy.outputs_copied', build_dir=build_path)}{C.RESET}")
+            _prebuild_sce_libc_bridge(tmp_build, env)
 
-        compile_commands = tmp_build / "compile_commands.json"
-        if compile_commands.exists():
-            shutil.copy2(compile_commands, project_dir / "compile_commands.json")
-            print(f"{C.GREEN}{t('build_deploy.compile_commands_copied')}{C.RESET}")
-        return True
+            build_args = ["cmake", "--build", str(tmp_build), "--parallel", jobs]
+            print(f"\n{t('build_deploy.running_command', cmd=' '.join(build_args))}\n")
+            r = subprocess.run(build_args, cwd=tmp_build, env=env)
+            if r.returncode != 0:
+                continue
+
+            if _copy_build_outputs(tmp_build, build_path):
+                print(f"{C.GREEN}{t('build_deploy.outputs_copied', build_dir=build_path)}{C.RESET}")
+
+            compile_commands = tmp_build / "compile_commands.json"
+            if compile_commands.exists():
+                shutil.copy2(compile_commands, project_dir / "compile_commands.json")
+                print(f"{C.GREEN}{t('build_deploy.compile_commands_copied')}{C.RESET}")
+            return True
+        return False
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -603,6 +703,14 @@ def _run_build(project_dir, preset, extra_args, build_dir="build", global_cfg=No
         if build_path.exists():
             shutil.rmtree(build_path, ignore_errors=True)
             print(t("build_deploy.clean_build_removed", build_dir=build_path))
+
+    # AppleDouble junk inside .git/modules breaks git when a vendored
+    # submodule's Makefile shells out to it (see _clean_appledouble_junk).
+    modules_dir = project_dir / ".git" / "modules"
+    if modules_dir.is_dir():
+        removed = _clean_appledouble_junk(modules_dir)
+        if removed:
+            print(t("build_deploy.appledouble_cleaned", path=modules_dir, count=removed))
 
     build_sh = project_dir / "build.sh"
     if not build_sh.exists():
